@@ -8,9 +8,19 @@ ADS/ADR/overseas-listing/new-share language, and asks an LLM ONE question:
 does this filing say anything about an ADS (American Depositary Share)
 issuance / ADR program change — and if so, what exactly?
 
-Every new filing produces an OWNER-ONLY Telegram alert either way (present
-or none). DART mirrors KRX/KIND exchange disclosures for listed companies,
-so the single RSS covers both systems.
+DART mirrors KRX/KIND exchange disclosures for listed companies, so the
+single RSS covers both systems.
+
+Who gets what (owner's rule, 2026-11-28):
+- The channel (TELEGRAM_CHANNEL_ID) gets the alerts, and ONLY for a filing
+  where a model finds ADS/ADR information, once that model has answered: the
+  filing header, then the verdict. A filing with no ADS/ADR information
+  produces no message anywhere; it is only logged.
+- Nothing is sent when a filing merely appears, and the keyword scan is
+  logged, not sent.
+- The owner's private chat gets technical notices only (a filing no model
+  could judge, a failed channel post, feed health). Never the channel.
+- With no channel configured, the alerts go to the owner's chat instead.
 
 Derived from spcx_capex_poller.py. Separate state file, no getUpdates, no
 subscribers, no broadcast — safe to run beside the MSTR poller (different
@@ -35,6 +45,7 @@ from pathlib import Path
 from typing import Optional
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 # ----------------------------------------------------------------------------
 # Config
@@ -46,9 +57,19 @@ VIEWER_MAIN = "https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcp}"
 VIEWER_PART = "https://dart.fss.or.kr/report/viewer.do"
 
 DEFAULT_INTERVAL = 5.0  # RSS poll period (s). Lower it only around 08:00 KST.
-REQUEST_TIMEOUT = 15   # filing-content fetches
+REQUEST_TIMEOUT = 15   # startup validation
 RSS_TIMEOUT = 4        # the 1s-cadence RSS poll: a 15s timeout was a 15s blind spot
-STATE_FILE = Path.home() / ".skhynix_dart_poller_state.json"
+# Filing-content fetches. DART leaves about 1 request in 350 hanging (200+ RSS polls a
+# day time out). One 15s try and then giving up lost a whole filing on 2026-11-27, so:
+# short read timeouts that grow, and every retry on a NEW connection.
+FETCH_CONNECT_TIMEOUT = 3
+FETCH_READ_TIMEOUTS = (4, 6, 10, 15)
+# Telegram sends. The system tries Telegram's IPv6 address first, and from the VPS that
+# address leaves about 1 connection in 12 hanging (6 of 75 on 2026-11-27); the IPv4
+# address never hung (0 of 75). A hang used to hold a message back for 15s. So: IPv4.
+TELEGRAM_TIMEOUT = (4, 15)  # connect, read
+STATE_FILE = Path(os.environ.get("SKH_STATE_FILE") or Path.home() / ".skhynix_dart_poller_state.json")
+DRY_RUN = False  # --dry-run: every Telegram message is logged instead of sent
 CONFIG_FILENAME = "config.env"
 MAX_LLM_CHARS = 60000
 MAX_PARTS = 12  # viewer sections fetched per filing
@@ -99,11 +120,21 @@ def make_session(ua: str) -> requests.Session:
     return s
 
 
+class FeedError(requests.RequestException):
+    """DART answered, but not with the feed."""
+
+
 def fetch_rss(session, corp: str):
-    """Yield (rcp_no, title, pub_utc_iso) newest first."""
+    """Yield (rcp_no, title, pub_utc_iso) newest first.
+
+    When DART is in trouble it redirects the feed to its error page, which arrives with
+    HTTP 200. That is NOT a good poll: on 2026-12-02 it was counted as one, so the
+    watcher reported "recovered" every time the error page loaded."""
     r = session.get(RSS_URL.format(corp=corp), timeout=RSS_TIMEOUT)
     r.raise_for_status()
     r.encoding = "utf-8"
+    if not re.search(r"<(rss|channel)\b", r.text, re.I):
+        raise FeedError("DART answered with a page that is not the feed (" + r.url.split("?")[0] + ")")
     out = []
     for item in re.findall(r"<item>(.*?)</item>", r.text, re.S):
         t = re.search(r"<title>(.*?)</title>", item, re.S)
@@ -148,11 +179,38 @@ def _strip(html_text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+def get_retry(session, url: str, params=None):
+    """GET for filing content. The first try uses the warm session; each retry opens
+    a new connection, because a hung request usually means a dead one. Network
+    errors and 5xx are retried, anything else is returned to the caller."""
+    last = None
+    for attempt, read_timeout in enumerate(FETCH_READ_TIMEOUTS, 1):
+        timeout = (FETCH_CONNECT_TIMEOUT, read_timeout)
+        try:
+            if attempt == 1:
+                r = session.get(url, params=params, timeout=timeout)
+            else:
+                r = requests.get(url, params=params, timeout=timeout, cookies=session.cookies,
+                                 headers={**session.headers, "Connection": "close"})
+            if r.status_code < 500:
+                return r
+            last = requests.HTTPError(f"HTTP {r.status_code}", response=r)
+        except requests.RequestException as e:
+            last = e
+        more = attempt < len(FETCH_READ_TIMEOUTS)
+        logging.warning(f"DART content fetch try {attempt}/{len(FETCH_READ_TIMEOUTS)} failed "
+                        f"({type(last).__name__}, read timeout {read_timeout}s); "
+                        + ("retrying on a new connection" if more else "giving up"))
+        if more:
+            time.sleep(0.2)
+    raise last
+
+
 def fetch_filing_text(session, rcp: str):
     """Full text of a DART filing via the viewer: main.do exposes the table of
     contents as JS vars (dcmNo/eleId/offset/length per section); viewer.do
     returns each section's HTML."""
-    main = session.get(VIEWER_MAIN.format(rcp=rcp), timeout=REQUEST_TIMEOUT)
+    main = get_retry(session, VIEWER_MAIN.format(rcp=rcp))
     main.raise_for_status()
     main_text = _decode(main)
     # Group node vars into sections.
@@ -179,10 +237,10 @@ def fetch_filing_text(session, rcp: str):
             continue
         seen.add(sig)
         try:
-            v = session.get(VIEWER_PART, params={
+            v = get_retry(session, VIEWER_PART, params={
                 "rcpNo": rcp, "dcmNo": n["dcmNo"], "eleId": n.get("eleId", "0"),
                 "offset": n.get("offset", "0"), "length": n.get("length", "0"),
-                "dtd": n.get("dtd", "dart3.xsd")}, timeout=REQUEST_TIMEOUT)
+                "dtd": n.get("dtd", "dart3.xsd")})
             txt = _strip(_decode(v))
             if txt:
                 parts.append(f"[{n.get('text', '')}] {txt}")
@@ -195,10 +253,21 @@ def fetch_filing_text(session, rcp: str):
 
 
 def validate_corp(session, corp: str) -> None:
-    r = session.get(RSS_URL.format(corp=corp), timeout=REQUEST_TIMEOUT)
-    r.encoding = "utf-8"
-    m = re.search(r"<channel>\s*<title>(.*?)</title>", r.text, re.S)
-    name = _html.unescape(m.group(1)) if m else ""
+    """Stops the program only when DART serves a feed and it is not SK hynix's. When DART
+    cannot be read at startup (outage, error page) the watcher carries on and the polling
+    loop keeps trying: exiting here would only make systemd restart it every 5s."""
+    try:
+        r = session.get(RSS_URL.format(corp=corp), timeout=REQUEST_TIMEOUT)
+        r.encoding = "utf-8"
+        m = re.search(r"<channel>\s*<title>(.*?)</title>", r.text, re.S)
+    except requests.RequestException as e:
+        logging.warning(f"DART feed could not be read at startup ({type(e).__name__}); not validated, carrying on.")
+        return
+    if not m:
+        logging.warning(f"DART did not serve the feed at startup (HTTP {r.status_code}, "
+                        f"{r.url.split('?')[0]}); not validated, carrying on.")
+        return
+    name = _html.unescape(m.group(1))
     if "하이닉스" not in name and "hynix" not in name.lower():
         raise SystemExit(f"DART corp code {corp} is not SK hynix (feed title: {name!r})")
     logging.info(f"DART feed validated: {name}")
@@ -295,11 +364,51 @@ def format_filing_alert(rcp, title, pub, hits) -> str:
 # ----------------------------------------------------------------------------
 
 
+def redact(s) -> str:
+    """requests puts the request URL, bot token included, into its error text."""
+    return re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<token>", str(s))
+
+
+class _IPv4Adapter(requests.adapters.HTTPAdapter):
+    """Binding the source to an IPv4 address makes the connection go over IPv4."""
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["source_address"] = ("0.0.0.0", 0)
+        return super().init_poolmanager(*args, **kwargs)
+
+
+def _never_connected(e: Exception) -> bool:
+    """True when no connection was made, so sending again cannot make a duplicate."""
+    if isinstance(e, requests.exceptions.ConnectTimeout):
+        return True
+    reason = getattr(e.args[0], "reason", None) if e.args else None
+    return isinstance(reason, NewConnectionError)
+
+
+def telegram_post(url: str, data: dict):
+    """Over IPv4. Only if no IPv4 connection can be made: once more in the system's own order."""
+    try:
+        with requests.Session() as s:
+            s.mount("https://", _IPv4Adapter())
+            return s.post(url, data=data, timeout=TELEGRAM_TIMEOUT)
+    except requests.RequestException as e:
+        if not _never_connected(e):
+            raise
+        logging.warning(f"Telegram: no IPv4 connection ({type(e).__name__}); trying the system default order")
+        return requests.post(url, data=data, timeout=TELEGRAM_TIMEOUT)
+
+
 def telegram_send(token: str, chat_id: str, text: str) -> None:
-    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                      data={"chat_id": chat_id, "text": text[:4096],
-                            "disable_web_page_preview": True}, timeout=15)
-    r.raise_for_status()
+    if DRY_RUN:
+        logging.info(f"[dry-run] to chat {chat_id}:\n{text}")
+        return
+    r = telegram_post(f"https://api.telegram.org/bot{token}/sendMessage",
+                      {"chat_id": chat_id, "text": text[:4096], "disable_web_page_preview": True})
+    if r.status_code >= 400:
+        try:
+            why = r.json().get("description", "")
+        except Exception:
+            why = ""
+        raise RuntimeError(f"Telegram HTTP {r.status_code}: {why}")
 
 
 def notify_owner(token, chat_id, text) -> None:
@@ -308,7 +417,7 @@ def notify_owner(token, chat_id, text) -> None:
     try:
         telegram_send(token, chat_id, text)
     except Exception as e:
-        logging.warning(f"Telegram send failed: {e}")
+        logging.warning(f"Telegram send failed: {redact(e)}")
 
 
 # ----------------------------------------------------------------------------
@@ -448,8 +557,15 @@ def analyze_with_openai(text: str, title: str, api_key: str, model: str,
         return None, f"{type(e).__name__}: {e}"
 
 
+def ads_present(llm: Optional[dict]) -> bool:
+    """True only for an explicit yes. This one test decides both the word on line 1
+    and whether the verdict goes to the channel, so the two can never disagree."""
+    v = (llm or {}).get("ads_info_present")
+    return v is True or (isinstance(v, str) and v.strip().lower() in ("true", "yes"))
+
+
 def format_llm_message(llm: dict, engine: str = "🤖") -> str:
-    present = bool(llm.get("ads_info_present"))
+    present = ads_present(llm)
     status = llm.get("ads_status") or ""
     # Nothing about ADS/ADR in the filing is grey, whatever status the model attached.
     # Colours are kept for filings that do say something (green = explicitly denied / no plan).
@@ -478,34 +594,51 @@ def format_llm_message(llm: dict, engine: str = "🤖") -> str:
 
 
 class HealthMonitor:
-    def __init__(self, token, chat_id, fail_threshold=5, heartbeat_secs=300):
+    """Tells the owner about the feed at most twice per outage: once when no poll has
+    succeeded for `down_secs`, and once when polls have then succeeded for `up_secs`
+    without a break. Anything shorter is logged, not sent. (The old rule, five failed
+    polls in a row, sent eleven notices in fourteen minutes during the DART outage of
+    2026-12-02, and the owner asked for the spam to stop.)"""
+
+    def __init__(self, token, chat_id, down_secs=600, up_secs=120, heartbeat_secs=300):
         self.token, self.chat_id = token, chat_id
-        self.fail_threshold, self.heartbeat_secs = fail_threshold, heartbeat_secs
+        self.down_secs, self.up_secs, self.heartbeat_secs = down_secs, up_secs, heartbeat_secs
+        now = time.monotonic()
         self.fails = 0
-        self.alerted = False
-        self.last_ok = time.monotonic()
-        self.last_hb = time.monotonic()
         self.last_reason = ""
+        self.last_ok = now      # the last poll that succeeded
+        self.ok_since = now     # start of the current unbroken run of good polls; None while failing
+        self.down_from = None   # set while a "down" notice is out: when that outage began
+        self.last_hb = now
 
     def ok(self):
-        self.last_ok = time.monotonic()
-        if self.alerted:
-            msg = "✅ SK hynix DART poller RECOVERED."
+        now = time.monotonic()
+        if self.ok_since is None:
+            self.ok_since = now
+            logging.info(f"DART feed readable again after {self.fails} failed poll(s), "
+                         f"{int(now - self.last_ok)}s since the last good one.")
+        self.last_ok = now
+        self.fails = 0
+        if self.down_from is not None and now - self.ok_since >= self.up_secs:
+            msg = (f"✅ SK hynix watcher: DART's feed is back after about "
+                   f"{max(1, round((self.ok_since - self.down_from) / 60))} min down. "
+                   f"The watcher is reading it again.")
             logging.warning(msg)
             notify_owner(self.token, self.chat_id, msg)
-            self.alerted = False
-        self.fails = 0
+            self.down_from = None
 
     def fail(self, reason):
+        now = time.monotonic()
         self.fails += 1
         self.last_reason = reason
-        if self.fails >= self.fail_threshold and not self.alerted:
-            msg = (f"⚠️ SK hynix DART poller DEGRADED — {self.fails} consecutive "
-                   f"failures ({reason}), {int(time.monotonic() - self.last_ok)}s "
-                   f"since last successful poll.")
+        self.ok_since = None
+        if self.down_from is None and now - self.last_ok >= self.down_secs:
+            self.down_from = self.last_ok
+            msg = (f"⚠️ SK hynix watcher: DART's feed has been unreadable for "
+                   f"{round((now - self.last_ok) / 60)} min ({reason}). New filings cannot be seen "
+                   f"until it is back. You get one message when it is.")
             logging.warning(msg)
             notify_owner(self.token, self.chat_id, msg)
-            self.alerted = True
 
     def heartbeat(self):
         now = time.monotonic()
@@ -531,16 +664,24 @@ def main():
     def cfg_get(k, d=None):
         return os.environ.get(k) or cfg.get(k) or d
 
-    ap = argparse.ArgumentParser(description="Watch SK hynix DART filings; ask LLM about ADS issuance. Owner-only alerts.")
+    ap = argparse.ArgumentParser(description="Watch SK hynix DART filings; ask LLM about ADS issuance. "
+                                             "Alerts go to the channel only when a model finds ADS/ADR information.")
     ap.add_argument("--corp-code", default=cfg_get("DART_CORP_CODE", DART_CORP_CODE))
     ap.add_argument("--interval", type=float, default=float(cfg_get("DART_INTERVAL", DEFAULT_INTERVAL)))
     ap.add_argument("--user-agent", default=cfg_get("DART_UA", "Mozilla/5.0 (compatible; filing-watcher) " + cfg_get("SEC_UA", "")))
     ap.add_argument("--prime", action="store_true", help="Mark current RSS items seen; run once before going live.")
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--backtest", default=None, help="Comma-separated rcpNo(s) to run through the pipeline (no state change, no Telegram).")
+    ap.add_argument("--backtest-file", default=None,
+                    help="Run a local text file through the pipeline as if it were a filing (no state change, no Telegram).")
+    ap.add_argument("--backtest-title", default="(sample file)")
+    ap.add_argument("--dry-run", action="store_true", help="Log every Telegram message instead of sending it.")
     ap.add_argument("--test-telegram", action="store_true")
     ap.add_argument("--telegram-token", default=cfg_get("TELEGRAM_BOT_TOKEN"))
     ap.add_argument("--telegram-chat-id", default=cfg_get("TELEGRAM_CHAT_ID"))
+    ap.add_argument("--channel-id", default=cfg_get("TELEGRAM_CHANNEL_ID", ""),
+                    help="Channel that gets the alerts, ONLY for filings where a model finds ADS/ADR "
+                         "information: the filing header, then that verdict. Empty = they go to the owner's chat.")
     ap.add_argument("--groq-api-key", default=cfg_get("GROQ_API_KEY"))
     ap.add_argument("--groq-model", default=cfg_get("GROQ_MODEL", "openai/gpt-oss-120b"))
     ap.add_argument("--llm-timeout", type=float, default=float(cfg_get("LLM_TIMEOUT", 45)))
@@ -549,7 +690,12 @@ def main():
     ap.add_argument("--openai-reasoning-effort", default=cfg_get("OPENAI_REASONING_EFFORT", "low"))
     ap.add_argument("--openai-extra-json", default=cfg_get("OPENAI_EXTRA_JSON", ""),
                     help='Extra JSON merged into the OpenAI request body, e.g. {"service_tier":"fast"}')
-    ap.add_argument("--health-fail-threshold", type=int, default=int(cfg_get("HEALTH_FAIL_THRESHOLD", 5)))
+    ap.add_argument("--health-fail-threshold", type=int, default=int(cfg_get("HEALTH_FAIL_THRESHOLD", 5)),
+                    help="No longer used by this watcher (see --health-down-secs).")
+    ap.add_argument("--health-down-secs", type=float, default=float(cfg_get("HEALTH_DOWN_SECS", 600)),
+                    help="Tell the owner once when no feed poll has succeeded for this long.")
+    ap.add_argument("--health-up-secs", type=float, default=float(cfg_get("HEALTH_UP_SECS", 120)),
+                    help="After that notice, tell the owner once when polls have succeeded this long without a break.")
     ap.add_argument("--heartbeat-secs", type=int, default=int(cfg_get("HEARTBEAT_SECS", 300)))
     ap.add_argument("--log-file", default=cfg_get("LOG_FILE"))
     ap.add_argument("--safe-interval", type=float, default=float(cfg_get("DART_SAFE_INTERVAL", 5.0)),
@@ -565,76 +711,119 @@ def main():
                         handlers=[logging.StreamHandler(sys.stdout),
                                   *([logging.FileHandler(args.log_file, encoding="utf-8")] if args.log_file else [])])
 
+    global DRY_RUN
+    DRY_RUN = args.dry_run
+
     session = make_session(args.user_agent)
     state = load_state()
     seen = set(state.get("seen_rcp", []))
 
-    def instant_alert(rcp, title, pub, source="DART"):
-        """Message 1 — sent the instant a filing is detected, BEFORE any
-        content fetch, so detection latency isn't padded by ~1s of HTTP."""
-        if source == "KIND":
-            link = f"https://kind.krx.co.kr/common/disclsviewer.do?method=search&acptno={rcp}"
-            ident = f"KIND no. {rcp}"
-        else:
-            link = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcp}"
-            ident = f"rcpNo {rcp}"
-        msg = (f"🇰🇷 NEW SK hynix filing — {title}\n"
-               f"{pub}  |  {ident}  |  via {source}\n{link}\n"
-               f"(keyword scan + LLM verdicts follow)")
-        logging.info(msg)
-        notify_owner(args.telegram_token, args.telegram_chat_id, msg)
+    def to_channel(text, notify=True):
+        """The one place a filing alert is sent. It gets only what `process` hands it:
+        a filing header and the verdict of a model that found ADS/ADR information.
+        With no channel configured, the owner's chat stands in for it."""
+        if not notify:
+            logging.info("[backtest: this would be posted to "
+                         + ("the channel" if args.channel_id else "the owner's chat (no channel set)") + "]\n" + text)
+            return
+        if not args.channel_id:
+            notify_owner(args.telegram_token, args.telegram_chat_id, text)
+            return
+        try:
+            telegram_send(args.telegram_token, args.channel_id, text)
+            logging.info("Posted to the channel: " + text.split("\n", 1)[0])
+        except Exception as e:
+            logging.warning(f"Channel send failed: {redact(e)}")
+            notify_owner(args.telegram_token, args.telegram_chat_id,
+                         (f"⚠️ SK hynix watcher: could not post to the channel ({redact(e)}). "
+                          f"The message was:\n\n{text}")[:4000])
 
-    def process(rcp, title, pub, notify=True):
-        """Fetch + keyword scan (message 2), then BOTH LLM passes in parallel
-        (messages 3/4, each sent the moment it completes). Runs in a worker
-        thread per filing so a burst never queues behind one filing's LLMs."""
-        text = fetch_filing_text(session, rcp)
+    def log_new_filing(rcp, title, pub, source="DART"):
+        """Log only. Nothing is sent when a filing merely appears: an alert goes out
+        only if a model finds ADS/ADR information in it (see `process`)."""
+        link = (f"https://kind.krx.co.kr/common/disclsviewer.do?method=search&acptno={rcp}" if source == "KIND"
+                else f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcp}")
+        logging.info(f"NEW SK hynix filing — {title}  |  {pub}  |  {rcp}  |  via {source}  |  {link}")
+
+    def process(rcp, title, pub, notify=True, text=None):
+        """Fetch, keyword scan (logged, not sent), then BOTH LLM passes in parallel.
+        A verdict that finds ADS/ADR information is posted to the channel the moment
+        it arrives, after the filing header. A NONE verdict is logged, not sent.
+        The owner's chat hears about a filing only when it could not be judged in
+        full: no text, or a model gave no answer. Runs in a worker thread per filing
+        so a burst never queues behind one filing's LLMs."""
+        link = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcp}"
+
+        def tell_owner(msg):
+            logging.warning(msg)
+            if notify:
+                notify_owner(args.telegram_token, args.telegram_chat_id, msg[:4000])
+
+        if text is None:
+            text = fetch_filing_text(session, rcp)
         logging.info(f"Fetched {len(text)} chars for {rcp} ({title})")
         hits = scan_ads(text)
-        msg = format_filing_alert(rcp, title, pub, hits)
+        logging.info("Keyword scan:\n" + format_filing_alert(rcp, title, pub, hits))
         if len(text) < 40:
-            msg = ("⚠️ FILING TEXT COULD NOT BE FETCHED — open the link and read it "
-                   "manually. (LLM skipped: no content to judge.)\n\n" + msg)
-        logging.info("Keyword scan:\n" + msg)
-        if notify:
-            notify_owner(args.telegram_token, args.telegram_chat_id, msg)
-        if len(text) < 40:
+            tell_owner(f"⚠️ NOT CHECKED — SK hynix filing: {title}\n"
+                       f"The filing text could not be fetched, so no model judged it. Read it manually:\n{link}")
             return hits
 
         def groq_pass():
             llm = analyze_with_llm(text, title, args.groq_api_key, args.groq_model, args.llm_timeout)
-            return (format_llm_message(llm, f"🤖 {args.groq_model}") if llm
-                    else f"🤖 {args.groq_model} call failed — no answer for this filing; read it manually.")
+            return (llm, None) if llm else (None, "call failed")
 
         def openai_pass():
-            oai, err = analyze_with_openai(text, title, args.openai_api_key,
-                                           args.openai_model, args.openai_reasoning_effort,
-                                           args.openai_extra_json, args.llm_timeout)
-            if oai:
-                return format_llm_message(oai, f"🧠 {args.openai_model}")
-            return f"🧠 {args.openai_model} unavailable — {err}" if args.openai_api_key else None
+            return analyze_with_openai(text, title, args.openai_api_key,
+                                       args.openai_model, args.openai_reasoning_effort,
+                                       args.openai_extra_json, args.llm_timeout)
 
-        jobs = []
+        jobs = {}             # future -> the model's name as shown in messages
+        outcomes = []         # one line per model, for the owner's notice if a model gave no answer
+        answered = 0
+        header_posted = False  # the filing header goes out once, before the first verdict
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"llm-{rcp[-4:]}") as ex:
             if args.groq_api_key:
-                jobs.append(ex.submit(groq_pass))
-            if args.openai_api_key or args.openai_model:
-                jobs.append(ex.submit(openai_pass))
+                jobs[ex.submit(groq_pass)] = f"🤖 {args.groq_model}"
+            if args.openai_api_key:
+                jobs[ex.submit(openai_pass)] = f"🧠 {args.openai_model}"
             for fut in as_completed(jobs):
+                name = jobs[fut]
                 try:
-                    out = fut.result()
+                    llm, err = fut.result()
                 except Exception as e:
-                    out = f"LLM pass raised: {e}"
-                if out:
-                    logging.info(out)
-                    if notify:
-                        notify_owner(args.telegram_token, args.telegram_chat_id, out)
+                    llm, err = None, f"{type(e).__name__}: {e}"
+                if not llm:
+                    logging.warning(f"{name} gave no answer for {rcp}: {redact(err)}")
+                    outcomes.append(f"{name}: no answer ({redact(err)})"[:400])
+                    continue
+                answered += 1
+                out = format_llm_message(llm, name)
+                logging.info(out)
+                outcomes.append(f"{name}: " + out.split("\n", 1)[0])
+                if ads_present(llm):
+                    if not header_posted:
+                        header_posted = True
+                        to_channel(f"🇰🇷 NEW SK hynix filing — {title}\n"
+                                   f"{pub}  |  rcpNo {rcp}  |  via DART\n{link}", notify)
+                    to_channel(out, notify)
+        if answered < len(jobs) or not jobs:
+            tell_owner((f"⚠️ CHECKED BY ONE MODEL ONLY — SK hynix filing: {title}\n" if answered else
+                        f"⚠️ NOT CHECKED by any model — SK hynix filing: {title}\n")
+                       + "\n".join(outcomes or ["No model is configured."])
+                       + ("\n" if answered else "\nRead it manually:\n") + link)
         return hits
 
     if args.test_telegram:
         telegram_send(args.telegram_token, args.telegram_chat_id,
                       "🧪 TEST — SK hynix DART watcher: owner-only delivery works.")
         logging.info("✅ test sent to owner only")
+        return
+
+    if args.backtest_file:
+        print(f"\n===== BACKTEST FILE {args.backtest_file} =====")
+        process("SAMPLE", args.backtest_title, "", notify=False,
+                text=Path(args.backtest_file).read_text(encoding="utf-8"))
         return
 
     if args.backtest:
@@ -673,9 +862,14 @@ def main():
     signal.signal(signal.SIGTERM, _sig)
 
     health = HealthMonitor(args.telegram_token, args.telegram_chat_id,
-                           args.health_fail_threshold, args.heartbeat_secs)
+                           args.health_down_secs, args.health_up_secs, args.heartbeat_secs)
     logging.info(f"Polling DART RSS for corp {args.corp_code} every {args.interval:.1f}s; "
-                 f"{len(seen)} seen; LLM={args.groq_model}; owner-only alerts.")
+                 f"{len(seen)} seen; LLM={args.groq_model}; "
+                 + (f"alerts go to channel {args.channel_id} only, and only when a model finds ADS/ADR "
+                    f"information; the owner's chat gets technical notices only."
+                    if args.channel_id else
+                    "no channel set: ADS/ADR alerts and technical notices go to the owner's chat.")
+                 + (" DRY RUN: nothing is sent." if DRY_RUN else ""))
     backoff = args.interval
     # Poll instrumentation: every poll is counted; a compact summary line is
     # logged each minute (status histogram, latency avg/max) so a creeping
@@ -694,8 +888,8 @@ def main():
     # ---- KIND racing feed (own thread, own session, own backoff) ----
     # pending_kind: norm_title -> (acptno, monotonic time) for filings KIND
     # announced that DART hasn't mirrored yet. When the DART item shows up we
-    # skip the duplicate instant alert, log the mirror lag, and use DART for
-    # the text/LLM passes (DART's viewer is the proven content path).
+    # log the mirror lag and use DART for the text/LLM passes (DART's viewer
+    # is the proven content path). KIND only logs; it sends nothing.
     state_lock = threading.Lock()
     pending_kind = {}
     kind_stats = {"n": 0, "codes": {}, "lat": []}
@@ -725,7 +919,7 @@ def main():
                     if already_on_dart:
                         logging.info(f"KIND {acptno} '{title}' — DART already had it; no duplicate alert.")
                     else:
-                        instant_alert(acptno, title, f"{hhmm} KST", source="KIND")
+                        log_new_filing(acptno, title, f"{hhmm} KST", source="KIND")
             except requests.HTTPError as e:
                 code = e.response.status_code if e.response is not None else "?"
                 with state_lock:
@@ -742,7 +936,7 @@ def main():
                 logging.exception(f"[KIND] unexpected: {e}")
             end = time.monotonic() + max(0.0, backoff - (time.monotonic() - t0))
             while not stop["flag"] and time.monotonic() < end:
-                time.sleep(min(0.2, end - time.monotonic()))
+                time.sleep(max(0.0, min(0.2, end - time.monotonic())))
 
     dart_recent_titles = set()
     kind_enabled = cfg_get("KIND_ENABLED", "true").lower() in ("1", "true", "yes")
@@ -771,17 +965,14 @@ def main():
             else:
                 if safe_until and backoff != args.interval:
                     logging.info(f"✅ cooldown complete — returning to {args.interval:.1f}s polling.")
-                    notify_owner(args.telegram_token, args.telegram_chat_id,
-                                 f"✅ SK hynix watcher: DART throttle cooldown over, back to "
-                                 f"{args.interval:.1f}s polling.")
                 safe_until = 0.0
                 backoff = args.interval
             health.ok()
             new_items = [i for i in items if i[0] not in seen]
             for rcp, title, pub in reversed(new_items):
-                # Claim + persist first, then the instant alert, then hand the
-                # heavy work to a worker thread and keep polling. A burst of N
-                # filings yields N instant alerts within the same second.
+                # Claim + persist first, then hand the heavy work to a worker
+                # thread and keep polling, so a burst of N filings is judged
+                # in parallel. Nothing is sent at this point.
                 with state_lock:
                     seen.add(rcp)
                     state["seen_rcp"] = sorted(seen)
@@ -791,9 +982,8 @@ def main():
                 if kind_first:
                     lag = time.monotonic() - kind_first[1]
                     logging.info(f"DART mirror for '{title}' arrived {lag:.1f}s after KIND "
-                                 f"(KIND {kind_first[0]} -> DART {rcp}); instant alert already sent.")
-                else:
-                    instant_alert(rcp, title, pub)
+                                 f"(KIND {kind_first[0]} -> DART {rcp}).")
+                log_new_filing(rcp, title, pub)
 
                 def _job(rcp=rcp, title=title, pub=pub):
                     try:
@@ -801,31 +991,41 @@ def main():
                     except Exception as e:
                         logging.exception(f"Error processing {rcp}: {e}")
                         notify_owner(args.telegram_token, args.telegram_chat_id,
-                                     f"⚠️ SK hynix filing {rcp} ({title}): content/LLM processing "
-                                     f"failed: {e} — read it manually:\n"
-                                     f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcp}")
+                                     (f"⚠️ NOT CHECKED — SK hynix filing: {title}\n"
+                                      f"Processing failed: {redact(e)}\nRead it manually:\n"
+                                      f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcp}")[:4000])
                 workers.submit(_job)
-        except requests.HTTPError as e:
-            code = e.response.status_code if e.response is not None else "?"
+        except (requests.HTTPError, FeedError) as e:
+            # The penalty box is logged, never sent: the owner hears about the feed only
+            # through HealthMonitor, once per real outage.
+            resp = getattr(e, "response", None)
+            if isinstance(e, FeedError):
+                code, label = "error page", "DART's error page instead of the feed"
+            else:
+                code = resp.status_code if resp is not None else "?"
+                label = f"HTTP {code}"
             stats["n"] += 1
             stats["codes"][str(code)] = stats["codes"].get(str(code), 0) + 1
-            if code in (403, 429, 500, 502, 503):
-                ra = e.response.headers.get("Retry-After") if e.response is not None else None
+            if code in (403, 429):
+                # DART is telling THIS client to slow down: back off harder each time.
+                ra = resp.headers.get("Retry-After") if resp is not None else None
                 entering = time.monotonic() >= safe_until
                 safe_until = time.monotonic() + args.safe_cooldown
                 backoff = (args.safe_interval if entering
                            else min(max(backoff, args.safe_interval) * 2, 60.0))
-                logging.warning(f"HTTP {code} from DART — throttle signal; polling at "
+                logging.warning(f"{label} from DART — throttle signal; polling at "
                                 f"{backoff:.0f}s for the next {args.safe_cooldown:.0f}s"
                                 + (f" (Retry-After={ra})" if ra else ""))
-                if entering:
-                    notify_owner(args.telegram_token, args.telegram_chat_id,
-                                 f"⚠️ SK hynix watcher: DART returned HTTP {code} — dropped to "
-                                 f"{args.safe_interval:.0f}s polling for {args.safe_cooldown/60:.0f} min "
-                                 f"(auto-returns to {args.interval:.1f}s after a clean cooldown).")
+            elif code in (500, 502, 503, "error page"):
+                # DART itself is in trouble: poll gently, but do not back off further,
+                # so the first good answer is seen within the safe interval.
+                safe_until = time.monotonic() + args.safe_cooldown
+                backoff = args.safe_interval
+                logging.warning(f"{label} from DART — DART is in trouble; polling at "
+                                f"{backoff:.0f}s for the next {args.safe_cooldown:.0f}s")
             else:
-                logging.warning(f"HTTP {code}: {e}")
-            health.fail(f"HTTP {code}")
+                logging.warning(f"{label}: {e}")
+            health.fail(label)
         except requests.RequestException as e:
             stats["n"] += 1
             stats["codes"][type(e).__name__] = stats["codes"].get(type(e).__name__, 0) + 1
@@ -851,8 +1051,10 @@ def main():
         if args.once:
             break
         end = time.monotonic() + max(0.0, backoff - (time.monotonic() - tick))
+        # The clock is read twice (loop test, then sleep length); time can run out in
+        # between, and a negative sleep crashed the watcher on 2026-12-04 05:09 UTC.
         while not stop["flag"] and time.monotonic() < end:
-            time.sleep(min(0.2, end - time.monotonic()))
+            time.sleep(max(0.0, min(0.2, end - time.monotonic())))
     workers.shutdown(wait=True)  # let in-flight LLM verdicts finish sending
     logging.info("Bye.")
 
